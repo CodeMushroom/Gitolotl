@@ -1764,16 +1764,77 @@ pub fn fetch(repo: String) -> R<String> {
     run_msg(&repo, &["fetch", "--all", "--prune", "--tags"])
 }
 
+/// Runs the pull itself. When it fails, git has already printed everything it fetched (one line
+/// per branch that moved) and that list would bury the reason, or hide it altogether: a merge
+/// conflict is reported on the other output stream. Say why, and leave the list out.
+fn pull_now(repo: &str, flag: &str) -> R<String> {
+    let o = exec(&dir(repo)?, &["pull", flag], None, &[])?;
+    if o.code == 0 {
+        return Ok(format!("{}\n{}", o.stdout.trim(), o.stderr.trim()).trim().to_string());
+    }
+    let why: Vec<&str> = o
+        .stdout
+        .lines()
+        .chain(o.stderr.lines())
+        .filter(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with("From "))
+        .collect();
+    if why.is_empty() {
+        return Err(fail(&o));
+    }
+    let mut msg = why.join("\n");
+    if msg.contains("CONFLICT") {
+        msg.push_str("\n\nEverything was fetched, and the merge is paused on the files above. Resolve them and continue, or abort to go back to where you were.");
+    }
+    Err(msg)
+}
+
+/// After a pull has fetched, brings the user's other local branches up to date where that is
+/// only a matter of moving forward: the branch is behind the remote branch it follows and has
+/// nothing of its own. Branches with their own commits, and branches checked out in any
+/// worktree, are left alone. git itself refuses anything that is not a fast-forward, so no
+/// commit can be lost. Returns the names of the branches that moved.
+fn fast_forward_others(repo: &str) -> Vec<String> {
+    let Ok(out) = run(repo, &["for-each-ref", "--format=%(refname)%1f%(upstream)%1f%(upstream:track,nobracket)%1f%(HEAD)%1f%(worktreepath)", "refs/heads"]) else {
+        return vec![];
+    };
+    let mut moved = vec![];
+    for l in out.lines() {
+        let f: Vec<&str> = l.split('\x1f').collect();
+        if f.len() != 5 || f[3] == "*" || !f[4].is_empty() || !f[1].starts_with("refs/remotes/") {
+            continue;
+        }
+        // "behind 3" and nothing else: not ahead, not gone
+        let only_behind = f[2].strip_prefix("behind ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if only_behind && run(repo, &["fetch", ".", &format!("{}:{}", f[1], f[0])]).is_ok() {
+            moved.push(f[0].trim_start_matches("refs/heads/").to_string());
+        }
+    }
+    moved
+}
+
+/// Pull the current branch, then bring the other local branches that are simply behind up to
+/// date as well, so everything the fetch brought in is reflected locally.
 #[tauri::command(async)]
 pub fn pull(repo: String, mode: String) -> R<String> {
-    let flag = match mode.as_str() {
+    let res = pull_current(&repo, &mode);
+    let moved = fast_forward_others(&repo);
+    let note = if moved.is_empty() { String::new() } else { format!("\n\nAlso brought up to date: {}.", moved.join(", ")) };
+    match res {
+        Ok(m) => Ok(format!("{m}{note}").trim().to_string()),
+        Err(e) => Err(format!("{e}{note}")),
+    }
+}
+
+fn pull_current(repo: &str, mode: &str) -> R<String> {
+    let repo = repo.to_string();
+    let flag = match mode {
         "rebase" => "--rebase",
         "ff-only" => "--ff-only",
         _ => "--no-rebase",
     };
     dir(&repo)?;
     if run(&repo, &["rev-parse", "-q", "--verify", "@{upstream}"]).is_ok() {
-        return run_msg(&repo, &["pull", flag]);
+        return pull_now(&repo, flag);
     }
 
     // No usable upstream. git's own answer is a wall of text about tracking information;
@@ -1802,7 +1863,7 @@ pub fn pull(repo: String, mode: String) -> R<String> {
     };
     let up = format!("{remote}/{branch}");
     run_msg(&repo, &["branch", &format!("--set-upstream-to={up}")])?;
-    let out = run_msg(&repo, &["pull", flag])?;
+    let out = pull_now(&repo, flag)?;
     Ok(format!("{branch} now tracks {up}.\n{out}").trim().to_string())
 }
 
@@ -2598,6 +2659,103 @@ mod tests {
         assert_eq!(c[0].parents, vec!["bb", "cc"]);
         assert_eq!(c[0].refs.len(), 2);
         assert_eq!(c[0].coauthors.len(), 2);
+    }
+
+    /// Pull also moves the other local branches that are only behind, and nothing else.
+    #[test]
+    fn pull_brings_other_branches_up_to_date() {
+        let (root, repo) = temp_repo("pullall");
+        let pid = std::process::id();
+        let bare = std::env::temp_dir().join(format!("gitolotl-pullall-bare-{pid}"));
+        let wt = std::env::temp_dir().join(format!("gitolotl-pullall-wt-{pid}"));
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&wt);
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_s = bare.to_string_lossy().into_owned();
+        run(&bare_s, &["init", "--bare"]).unwrap();
+        let tip = |r: &str| run(&repo, &["rev-parse", r]).unwrap().trim().to_string();
+        let write = |file: &str, msg: &str| {
+            std::fs::write(Path::new(&repo).join(file), msg).unwrap();
+            stage_all(repo.clone()).unwrap();
+            commit(repo.clone(), msg.into(), false, false).unwrap();
+        };
+        write("a.txt", "base");
+        let main = cur_branch(&repo);
+        let base = tip("HEAD");
+        run(&repo, &["remote", "add", "origin", &bare_s]).unwrap();
+        for b in ["behind", "mixed", "held", "local-only"] {
+            run(&repo, &["branch", b]).unwrap();
+        }
+        run(&repo, &["push", "-u", "origin", &main, "behind", "mixed", "held"]).unwrap();
+        // "mixed" has a commit of its own; "held" is checked out in another worktree
+        checkout(repo.clone(), "mixed".into(), "head".into()).unwrap();
+        write("mine.txt", "mine");
+        let mixed = tip("mixed");
+        checkout(repo.clone(), main.clone(), "head".into()).unwrap();
+        add_worktree(repo.clone(), wt.to_string_lossy().into_owned(), "held".into(), false).unwrap();
+
+        // Someone else moves every branch on the remote, without this clone knowing.
+        write("a.txt", "newer");
+        let newer = tip("HEAD");
+        let spec = |b: &str| format!("HEAD:refs/heads/{b}");
+        run(&repo, &["push", &bare_s, &spec(&main), &spec("behind"), &spec("mixed"), &spec("held")]).unwrap();
+        run(&repo, &["reset", "--hard", &base]).unwrap();
+
+        let msg = pull(repo.clone(), "merge".into()).unwrap();
+        assert!(msg.contains("Also brought up to date: behind."), "{msg}");
+        assert_eq!(tip(&main), newer, "the current branch is pulled as before");
+        assert_eq!(tip("behind"), newer, "a branch that was only behind catches up");
+        assert_eq!(tip("mixed"), mixed, "a branch with its own commits is left alone");
+        assert_eq!(tip("held"), base, "a branch open in another worktree is left alone");
+        assert_eq!(tip("local-only"), base, "a branch that follows nothing is left alone");
+        // nothing left to do the second time
+        assert!(!pull(repo.clone(), "merge".into()).unwrap().contains("Also brought"));
+
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// A pull that cannot finish says why, not just what it fetched on the way.
+    #[test]
+    fn failed_pull_says_why() {
+        let (root, repo) = temp_repo("pullwhy");
+        let bare = std::env::temp_dir().join(format!("gitolotl-pullwhy-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        let bare_s = bare.to_string_lossy().into_owned();
+        run(&bare_s, &["init", "--bare"]).unwrap();
+        let write = |text: &str, msg: &str| {
+            std::fs::write(Path::new(&repo).join("a.txt"), text).unwrap();
+            stage_all(repo.clone()).unwrap();
+            commit(repo.clone(), msg.into(), false, false).unwrap();
+        };
+        write("base\n", "base");
+        let main = cur_branch(&repo);
+        run(&repo, &["remote", "add", "origin", &bare_s]).unwrap();
+        run(&repo, &["push", "-u", "origin", &main]).unwrap();
+
+        // Someone else moves the branch and adds another one, without this clone knowing.
+        write("theirs\n", "theirs");
+        run(&repo, &["push", &bare_s, &format!("HEAD:refs/heads/{main}"), "HEAD:refs/heads/someone-elses"]).unwrap();
+        run(&repo, &["reset", "--hard", "HEAD~1"]).unwrap();
+        write("ours\n", "ours");
+
+        let err = pull(repo.clone(), "merge".into()).unwrap_err();
+        assert!(err.contains("CONFLICT") && err.contains("a.txt"), "{err}");
+        assert!(err.contains("merge is paused"), "{err}");
+        assert!(!err.contains("someone-elses") && !err.contains("From "), "the list of fetched branches is left out: {err}");
+        // ...but everything was fetched, the other branch included
+        assert!(get_refs(repo.clone()).unwrap().iter().any(|r| r.short == "origin/someone-elses"));
+        assert_eq!(get_status(repo.clone()).unwrap().state, "merge");
+        op_abort(repo.clone(), "merge".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(Path::new(&repo).join("a.txt")).unwrap().replace("\r\n", "\n"), "ours\n");
+
+        let err = pull(repo.clone(), "ff-only".into()).unwrap_err();
+        assert!(err.to_lowercase().contains("fast-forward"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     /// The "mine" view, and what clean-up relies on: knowing what is merged, never dropping

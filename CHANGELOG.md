@@ -3,6 +3,11 @@
 The section for a version becomes the "What's new" text of its release and of the in-app update prompt.
 Keep entries short and written for users.
 
+## 0.2.12
+
+- Pull now also brings your other local branches up to date when they are simply behind their remote branch, so master and staging keep up without switching to them. Branches with their own commits, or open in another worktree, are left alone.
+- When a pull fails, Gitolotl now says why (for example which files conflict) instead of showing only the list of branches it fetched. After a conflict it also says that the merge is paused and can be continued or aborted.
+
 ## 0.2.11
 
 - Gitolotl now notices changes made outside it as they happen. When an editor, the git command line or an AI agent edits or deletes a file, stages, commits, switches or creates a branch, fetches, pushes or stashes, the window updates by itself, focused or not.

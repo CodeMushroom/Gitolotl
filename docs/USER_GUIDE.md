@@ -98,6 +98,9 @@ message, author or hash).
   other. If you have uncommitted changes it also asks whether to **bring them** to the new branch or
   **leave them** behind as a stash on the branch you were on. Either way nothing is lost: if the changes
   cannot come along, or the switch fails, your work is left exactly as it was.
+- **Pull** updates the branch you are on, and then moves your other local branches forward too when they
+  are simply behind the remote branch they follow (so `master` and `staging` keep up without switching
+  to them). Branches with commits of their own, or open in another worktree, are never touched.
 - **Primary branches** (the remote's default branch, plus `main`, `master`, `staging`, `develop` and
   similar) are pinned to the top of the branch lists.
 - **Branch labels in the graph take the colour of their line.** Local branches are tinted, remote
